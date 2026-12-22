@@ -1,0 +1,171 @@
+name: Patina CI queue
+
+# Tests an arbitrary commit of this fork. Each push to this branch carries one
+# request.json; every request runs under this one ref so all of them share the
+# same compile cache.
+on:
+  push:
+    branches: [patina/ci-queue]
+
+permissions:
+  contents: read
+
+jobs:
+  request:
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.r.outputs.sha }}
+      mode: ${{ steps.r.outputs.mode }}
+      tests: ${{ steps.r.outputs.tests }}
+      packages: ${{ steps.r.outputs.packages }}
+      base: ${{ steps.r.outputs.base }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: r
+        run: |
+          for k in sha mode tests packages base; do
+            { echo "$k<<__EOF__"; jq -r --arg k "$k" '.[$k] // ""' request.json; echo "__EOF__"; } >> "$GITHUB_OUTPUT"
+          done
+          cat request.json
+
+  lint:
+    needs: request
+    if: contains(fromJSON('["lint","focus+lint","gate"]'), needs.request.outputs.mode)
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { ref: '${{ needs.request.outputs.sha }}', fetch-depth: 0 }
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+        with: { target: wasm32-unknown-unknown, cache-shared-key: patina-debug, rustflags: '' }
+      - uses: mozilla-actions/sccache-action@9e7fa8a12102821edf02ca5dbea1acd0f89a2696 # v0.0.10
+      - run: |
+          { echo SCCACHE_GHA_ENABLED=true; echo RUSTC_WRAPPER=sccache; echo CARGO_INCREMENTAL=0; } >> "$GITHUB_ENV"
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        if: ${{ !cancelled() }}
+        run: |
+          cargo clippy --locked --workspace --exclude phase-tauri --test 'integration*' --features engine/proptest -- -D warnings
+          cargo clippy --locked --workspace --exclude phase-tauri --all-targets --features engine/proptest -- -D warnings
+      - name: Source gates
+        if: ${{ !cancelled() }}
+        env: { BASE: '${{ needs.request.outputs.base }}' }
+        run: |
+          rc=0
+          for g in "check-interaction-bindings.sh --check" "check-parser-combinators.sh $BASE" check-prelowered-ratchet.sh check-skill-doc.sh check-cr-citation-anchors.sh "check-engine-authorities.sh $BASE" check-resolution-frame-boundaries.sh "check-test-card-data-load.sh $BASE"; do
+            echo "::group::$g"; ./scripts/$g || { rc=1; echo "GATE FAILED: $g"; }; echo "::endgroup::"
+          done
+          exit $rc
+
+  focus:
+    needs: request
+    if: contains(fromJSON('["focus","focus+lint"]'), needs.request.outputs.mode)
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { ref: '${{ needs.request.outputs.sha }}' }
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+        with: { cache-shared-key: patina-debug, rustflags: '' }
+      - uses: mozilla-actions/sccache-action@9e7fa8a12102821edf02ca5dbea1acd0f89a2696 # v0.0.10
+      - uses: taiki-e/install-action@b80e2bb2635f28eb98b9fce1e2f0887e1535c6b2 # v2.90.0
+        with: { tool: cargo-nextest }
+      - name: Swap and limits
+        run: |
+          { echo SCCACHE_GHA_ENABLED=true; echo RUSTC_WRAPPER=sccache; echo CARGO_INCREMENTAL=0; echo CARGO_BUILD_JOBS=2; } >> "$GITHUB_ENV"
+          sudo fallocate -l 16G /swapfile-build && sudo chmod 600 /swapfile-build && sudo mkswap /swapfile-build && sudo swapon /swapfile-build || true
+          df -h /; free -h
+      - name: Focused tests
+        env: { TESTS: '${{ needs.request.outputs.tests }}', PACKAGES: '${{ needs.request.outputs.packages }}' }
+        run: |
+          args=(); for p in $PACKAGES; do args+=(-p "$p"); done
+          cargo nextest run --profile ci "${args[@]}" --no-fail-fast --status-level fail --final-status-level fail -E "$TESTS"
+
+  cards:
+    needs: request
+    if: contains(fromJSON('["cards","gate"]'), needs.request.outputs.mode)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { ref: '${{ needs.request.outputs.sha }}', fetch-depth: 2 }
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+        with: { cache-shared-key: patina-tool, rustflags: '' }
+      - uses: mozilla-actions/sccache-action@9e7fa8a12102821edf02ca5dbea1acd0f89a2696 # v0.0.10
+      - run: |
+          { echo SCCACHE_GHA_ENABLED=true; echo RUSTC_WRAPPER=sccache; echo CARGO_INCREMENTAL=0; echo "WEEK=$(date +%Y-W%V)"; } >> "$GITHUB_ENV"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: { path: data/mtgjson/AtomicCards.json, key: 'patina-mtgjson-${{ env.WEEK }}' }
+      - run: |
+          if [ ! -f data/mtgjson/AtomicCards.json ]; then mkdir -p data/mtgjson; source scripts/lib/mtgjson-fetch.sh; mtgjson_download AtomicCards.json data/mtgjson/AtomicCards.json; fi
+      - name: Generate card data
+        run: cargo run --profile tool --features cli --bin oracle-gen -- data/ --stats --names-out data/card-names.json > data/card-data.json
+      - run: cargo run --profile tool --features cli --bin card-data-validate -- data/card-data.json
+      - run: cargo run --profile tool --features cli --bin coverage-report -- data/ --all > data/coverage-data.json
+      - run: |
+          jq '{total_cards, supported_cards, coverage_pct}' data/coverage-data.json
+          mkdir out; zstd -q -10 data/coverage-data.json -o out/coverage-data.json.zst; zstd -q -10 data/card-data.json -o out/card-data.json.zst; cp data/card-data.provenance.json out/
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with: { name: cards, path: out/, compression-level: 0, retention-days: 14 }
+
+  build:
+    needs: request
+    if: needs.request.outputs.mode == 'gate'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { ref: '${{ needs.request.outputs.sha }}' }
+      - name: Free disk
+        run: |
+          [ "$(df --output=avail --block-size=1G / | tail -n1 | tr -d ' ')" -ge 70 ] || sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+        with: { cache-shared-key: patina-debug, rustflags: '' }
+      - uses: mozilla-actions/sccache-action@9e7fa8a12102821edf02ca5dbea1acd0f89a2696 # v0.0.10
+      - uses: taiki-e/install-action@b80e2bb2635f28eb98b9fce1e2f0887e1535c6b2 # v2.90.0
+        with: { tool: cargo-nextest }
+      - name: Swap and limits
+        run: |
+          { echo SCCACHE_GHA_ENABLED=true; echo RUSTC_WRAPPER=sccache; echo CARGO_INCREMENTAL=0; echo CARGO_BUILD_JOBS=2; } >> "$GITHUB_ENV"
+          sudo fallocate -l 16G /swapfile-build && sudo chmod 600 /swapfile-build && sudo mkswap /swapfile-build && sudo swapon /swapfile-build || true
+      - run: cargo nextest archive --profile ci --workspace --exclude phase-tauri --features engine/proptest --archive-file nextest-archive.tar.zst
+      - run: |
+          cargo build -p probe-pin
+          cargo build -p phase-ai --bin ai-commander --bin ai-duel --bin ai-gate
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with: { name: nextest-archive, path: nextest-archive.tar.zst, compression-level: 0, retention-days: 1 }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: test-runtime-binaries
+          path: |
+            target/debug/probe-pin
+            target/debug/ai-commander
+            target/debug/ai-duel
+            target/debug/ai-gate
+          compression-level: 0
+          retention-days: 1
+
+  test:
+    needs: [request, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy: { fail-fast: false, matrix: { shard: [1, 2, 3, 4, 5, 6] } }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { ref: '${{ needs.request.outputs.sha }}' }
+      - run: |
+          [ "$(df --output=avail --block-size=1G / | tail -n1 | tr -d ' ')" -ge 70 ] || sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+        with: { cache: false, rustflags: '' }
+      - uses: taiki-e/install-action@b80e2bb2635f28eb98b9fce1e2f0887e1535c6b2 # v2.90.0
+        with: { tool: cargo-nextest }
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with: { name: nextest-archive }
+      - run: mkdir -p target
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with: { name: test-runtime-binaries, path: target/debug }
+      - run: chmod +x target/debug/probe-pin target/debug/ai-*
+      - env: { PROPTEST_CASES: '32' }
+        run: cargo-nextest nextest run --profile ci --no-fail-fast --partition count:${{ matrix.shard }}/6 --archive-file nextest-archive.tar.zst --extract-to target --status-level fail --final-status-level fail

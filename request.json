@@ -1,0 +1,9 @@
+{
+  "sha": "2dba81589bb2bf98e5e6588b0c6593c7966f10da",
+  "mode": "gate",
+  "tests": "all()",
+  "packages": "phase-engine",
+  "base": "e5af25d92840fba4f0ea36b7690883c5adb6b907",
+  "label": "upstream-baseline-318b246027",
+  "at": "2026-12-22T21:12:56Z"
+}
